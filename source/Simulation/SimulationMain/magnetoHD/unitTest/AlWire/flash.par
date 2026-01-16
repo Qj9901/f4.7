@@ -1,0 +1,273 @@
+run_comment = "Testing mag diffusion + circuits"
+log_file    = "alwire.log"
+
+unitsystem="None"
+ 
+###########################
+#                         #
+#     TIME PARAMETERS     #
+#                         #
+###########################
+tmax           = 500.e-5   #50.e-5      # stop time in s
+# dtmin          = 1.0e-15    # minimum timestep in s
+# dtinit         = 1.0e+13    # Initial timestep in s
+# dtmax          = 1e-3       # Maximum allowable timestep in us
+dtmin = 2.e-5
+dtmax = 2.e-5
+nend           = 200    # Maximum number of steps to take
+tstep_change_factor = 2.0  # Maximum timestep changes
+tsttepSlowStartFactor=1.
+cfl            = 0.3       
+#dt_diff_factor = 1.0e+100 # Disable diffusion dt
+#rt_dtFactor    = 1.0e+100
+#hx_dtFactor    = 1.0e+100
+## ---------------------------------------------------------------##
+##  SWITCHES SPECIFIC TO THE SUPER-TIME-STEPPING (STS) ALGORITHM  ##
+##  NOTE: For details on using STS runtime parameters, please     ##
+##        refer to user's guide (Driver chapter).                 ##
+useSTS                  = .false.
+nstepTotalSTS           = 5
+nuSTS                   = 0.2
+## ---------------------------------------------------------------##
+
+##########################
+#                        #
+#     I/O PARAMETERS     #
+#                        #
+##########################
+
+### Checkpoint Options  ###
+#convertToConsvdInMeshInterp = .true.
+checkpointFileIntervalTime = 1e-1
+checkpointFileIntervalStep = 0
+
+### Plot Options ###
+plotFileNumber       = 0
+#plotFileIntervalStep = 100
+plotFileIntervalTime = 0.01
+plot_var_1           = "dens"
+plot_var_2           = "magz"
+plot_var_3           = "temp"
+plot_var_4           = "pres"
+
+### Restart Options ###
+restart              = .false.
+checkpointFileNumber = 0
+
+###########################
+#                         #
+#     MESH PARAMETERS     #
+#                         #
+###########################
+geometry = "cylindrical"
+
+# Domain size:
+xmin            = 0.0    # radial direction
+xmax            = 0.686
+ymin            = 0.0    # axial direction
+ymax            = 0.5
+
+# AMR settings
+nblockx	= 4         # total blocks in x direction
+nblocky	= 4         # total blocks in y direction 
+lrefine_min_init = 4
+lrefine_min	= 1
+lrefine_max     = 1
+basenm      = "debug_"
+nrefs           = 1
+refine_var_1	= "magz"
+refine_var_2	= "res1"
+eintSwitch	= 0.0
+flux_correct    = .true.   # AMR Flux conservation
+
+# The parameters below are only necessary for the Uniform Grid
+iGridSize	= 128	#defined as nxb * iprocs
+jGridSize	= 128    #defined as nyb * jprocs
+kGridSize	= 1	#defined as nzb * kprocs
+iProcs		= 1	#number or procs in the i direction
+jProcs		= 1	#number or procs in the j direction
+kProcs		= 1	#number or procs in the k direction
+meshCopyCount   = 1
+
+# When using UG, iProcs, jProcs and kProcs must be specified.
+# These are the processors along each of the dimensions
+# FIXEDBLOCKSIZE mode ::
+#	When using fixed blocksize, iGridSize etc are redundant in
+#	runtime parameters. These quantities are calculated as 
+#	iGridSize = NXB*iprocs
+#	jGridSize = NYB*jprocs
+#	kGridSize = NZB*kprocs
+# NONFIXEDBLOCKSIZE mode ::
+#	iGridSize etc must be specified. They constitute the global
+#	number of grid points in the physical domain without taking 
+#	the guard cell into account. The local blocksize is calculated
+#	as iGridSize/iprocs  etc.
+
+
+
+
+############################
+#                          #
+#     HYDRO PARAMETERS     #
+#                          #
+############################
+useHydro = .false.   # false to freeze velocities everywhere
+ 
+useDiffuseVisc   = .false.
+useViscosity		= .false.
+#diff_visc_nu 		= 4.0E-4
+
+# Hydro boundary conditions:
+xl_boundary_type = "axisymmetric" 
+xr_boundary_type = "user" #"reflect"
+yl_boundary_type = "periodic"
+yr_boundary_type = "periodic"
+zl_boundary_type = "outflow"
+zr_boundary_type = "outflow"
+
+##########################
+#                        #
+#     EOS PARAMETERS     #
+#                        #
+##########################
+eosModeInit        = "dens_ie" 
+hy_eosModeGc       = "dens_ie" 
+eos_singlespeciesa = 1.0
+eos_singlespeciesz = 1.0
+smallt           = 1.E-13
+smallx           = 1.E-10
+smlrho         = 1.E-7
+smalle = 1.e-13
+#eos_useLogTables = .false.
+#	Specific heats ratio
+gamma           = 1.66666666666666667
+
+vacu_minTemp = 273.
+vacu_maxTemp = 11606.
+
+
+##########################
+#                        #
+#     MHD PARAMETERS     #
+#                        #
+##########################
+
+#	DivB control switch
+killdivb	= .true.
+# Resistivity
+useDiffuse	= .true.
+useMagneticResistivity	= .true.
+resistivitySolver = "implicit"
+resistivityForm = "parallel"
+res_vacDens = 1.E-3
+res_vacRes  = 1.E4
+diff_magThetaImplct = 1.0
+diff_magFlMode = "fl_none"
+diff_magFlCoef = 1.0
+diff_magzXlBoundaryType = "neumann"
+diff_magzXrBoundaryType = "circuit"
+diff_magzYlBoundaryType = "neumann"
+diff_magzYrBoundaryType = "neumann"
+diff_magzZlBoundaryType = "neumann"
+diff_magzZrBoundaryType = "neumann"
+
+gr_hypreSolverType = "HYPRE_GMRES"
+gr_hypreMaxIter = 1000
+gr_hypreMaxIterMag = 10000
+gr_hyprereltol = 1.e-6
+gr_hyprereltolMag = 1.e-14
+gr_hypreUseMagFloor = .false.
+gr_hypreMagFloor = 0.0
+
+conserveAngField = .true.   # Required for hy_fullSpecMsFluxHandling+MHD
+conserveAngMom = .false.
+#resistivity 		= 222.5  # 222.5 = c^2/4pi* 3.1E-18 [Al in sec]
+dt_diff_factor  = 1.e10 #Set large for implicit
+
+circ_currFile = "current.dat"
+
+## -------------------------------------------------------------##
+##  SWITCHES SPECIFIC TO THE UNSPLIT STAGGERED MESH MHD SOLVER  ##
+## NOTE: Overwrites many of the Hydro settings
+#	I. INTERPOLATION SCHEME:
+order		= 2      # Interpolation order (first/second/third/fifth order)
+slopeLimiter    = "minmod"   # Slope limiters (minmod, mc, vanLeer, hybrid, limited)
+LimitedSlopeBeta= 1.     # Slope parameter for the "limited" slope by Toro
+charLimiting	= .true. # Characteristic limiting vs. Primitive limiting
+
+
+use_avisc	= .false. # use artificial viscosity (originally for PPM)
+cvisc		= 0.1     # coefficient for artificial viscosity
+use_flattening	= .false. # use flattening (dissipative) (originally for PPM)
+use_steepening	= .false. # use contact steepening (originally for PPM)
+use_upwindTVD	= .false. # use upwind biased TVD slope for PPM (need nguard=6)
+
+
+#	II. MAGNETIC(B) AND ELECTRIC(E) FIELDS:
+E_modification	= .true.           # High order algorithm for E-field construction
+energyFix	= .true.           # Update magnetic energy using staggered B-fields
+ForceHydroLimit	= .false.          # Pure Hydro Limit (B=0)
+prolMethod      = "balsara_prol" # Prolongation method (injecton_prol, balsara_prol)
+
+
+#	III. RIEMANN SOLVERS:
+RiemannSolver	= "HLLD"       # Roe, HLL, HLLC, HLLD, LLF, Marquina
+entropy         = .false.     # Entropy fix for the Roe solver
+
+
+#	IV. STRONG SHOCK HANDELING SCHEME:
+shockDetect	= .false.     # Shock Detect for numerical stability
+## -------------------------------------------------------------##
+
+
+
+#########################################
+#                                       #
+#     THERMAL CONDUCTION PARAMETERS     #
+#     From: magnetoHD/AnisoCond         #
+#########################################
+#useDiffuse = .false.
+useDiffuseTherm = .false.   # CAREFUL WITH RESISTIVITY
+useConductivity = .false.
+diff_useEleCond = .false.
+diff_useIonCond = .false.
+diff_anisoCondForEle = .false.  #true for MHD cond runs
+diff_useCrossCond = .false.     # true?
+diff_thetaImplct               = 1.
+diff_ionThetaImplct               = 1.
+diff_eleFlMode  = "fl_larsen"    # FROM LASERSLAB
+diff_eleFlCoef  = 0.06           # FROM LASERSLAB
+
+diff_eleXlBoundaryType = "neumann"
+diff_eleXrBoundaryType = "neumann"
+diff_eleYlBoundaryType = "neumann"
+diff_eleYrBoundaryType = "neumann"
+diff_eleZlBoundaryType = "neumann"
+diff_eleZrBoundaryType = "neumann"
+
+diff_ionXlBoundaryType = "neumann"
+diff_ionXrBoundaryType = "neumann"
+diff_ionYlBoundaryType = "neumann"
+diff_ionYrBoundaryType = "neumann"
+diff_ionZlBoundaryType = "neumann"
+diff_ionZrBoundaryType = "neumann"
+
+
+########################################
+#                                      #
+#     RADIATION/OPACITY PARAMETERS     #
+#     # From: LaserSlab                #
+########################################
+rt_useMGD       = .false.
+useOpacity     = .false.
+
+####################################
+#                                  #
+#     HEAT EXCHANGE PARAMETERS     #
+#                                  #
+####################################
+useHeatexchange = .false. # E-I coupling
+
+
+
+

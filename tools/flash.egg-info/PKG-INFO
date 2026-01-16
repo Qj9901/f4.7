@@ -1,0 +1,7 @@
+Metadata-Version: 2.1
+Name: flash
+Version: 0.1
+Summary: A modular, parallel multiphysics simulation code capable of handling general compressible flow problems found in many astrophysical environments.
+Home-page: http://flash.uchicago.edu/
+Author: The Flash Center
+Author-email: eder@flash.uchicago.edu

@@ -1,0 +1,33 @@
+# Config file for source/physics/materialProperties/MagneticResistivity/MagneticResistivityMain
+
+DEFAULT Constant
+PPDEFINE MAGNETIC_RESISTIVITY
+EXCLUSIVE Constant DaviesWen SpitzerHighZ
+
+D	  useMagneticResistivity flags whether the magnetic resistivity material property is being used
+PARAMETER useMagneticResistivity BOOLEAN TRUE
+
+D resistivitySolver  choose implicit or explicit solver
+PARAMETER resistivitySolver STRING "explicit" 
+
+D resistivityForm  choose the form of the resistive term used in Ohm's Law 
+PARAMETER resistivityForm STRING "perpendicular"
+
+D res_addAnomRes  adds anomalous resistivity to classic calculation
+PARAMETER res_addAnomRes BOOLEAN FALSE
+
+D res_anomCoef coefficient for anomalous resistivity
+PARAMETER res_anomCoef REAL 0.01
+
+D res_vacSpec  cells that are this species may be treated as vacuum
+PARAMETER res_vacSpec STRING "vacu"
+
+D res_vacDens  cells with density at or below this value treated as vacuum
+PARAMETER res_vacDens REAL 0.0
+
+D res_vacFrac  cells with vacuum  mass fraction greater than this value treated as vacuum
+PARAMETER res_vacFrac REAL 0.5
+
+D res_vacRes  anomalous vacuum resistivity added to total resistivity for vacuum cells
+PARAMETER res_vacRes REAL 0.0
+

@@ -1,0 +1,1070 @@
+!!****if* source/physics/Diffuse/DiffuseMain/Unsplit/diff_advanceMag
+!!
+!!  NAME 
+!!
+!!  diff_advanceMag
+!!
+!!  SYNOPSIS
+!!
+!!  call diff_advanceMag(integer(IN)                  :: blockCount,
+!!                         integer(IN)                  :: blockList(blockCount),
+!!                         real(IN)                     :: dt,
+!!                         integer, OPTIONAL, intent(IN):: pass)
+!!
+!!  DESCRIPTION 
+!!      This routine advances the magnetic diffusion equation (i.e., resistivity).
+!!      An implicit scheme is used. 
+!!
+!!      Supported boundary conditions are: 
+!!                PERIODIC, OUTFLOW (tested).
+!!                DIRICHLET (untested).
+!!
+!!
+!! ARGUMENTS
+!!
+!!  blockCount   - The number of blocks in the list
+!!  blockList(:) - The list of blocks on which the solution must be updated
+!!   dt           : The time step
+!!   pass         : pass=1 directional order of solution sweep X-Y-Z, 
+!!                  pass=2 directional order of solution sweep Z-Y-X.
+!!  dt           - The time step
+!!
+!! SIDE EFFECTS
+!!
+!!  Updates certain variables in permanent UNK storage to contain the
+!!  updated B-field and some auxiliaries.  Invokes a solver (of the magnetic
+!!  diffusion equation). On return,
+!!     MAG(X,Y,Z)_VAR:  contains updated B-fields for the current simulation time.
+!!
+!!  May modify certain variables used for intermediate results by the solvers
+!!  invoked. The list of variables depends on the Diffuse implementation.
+!!  The following information is subject to change.
+!!     RES1_VAR:  contains parallel resistivity that was passed to Grid_advanceMagDiffusion
+!!     RES2_VAR:  contains perpendicular resistivity that was passed to Grid_advanceMagDiffusion
+!!  
+!! NOTES
+!!
+!!  The interface of this subroutine must be explicitly known to code that
+!!  calls it.  The simplest way to make it so is to have something like
+!!    use diff_interface,ONLY: diff_advanceMag
+!!  in the calling routine.
+!!***
+
+!!REORDER(4): solnVec
+
+#define DEBUG_GRID_GCMASK
+
+subroutine diff_advanceMag(blockCount,blockList,dt,pass)
+
+
+  use Diffuse_data, ONLY : diffusion_cutoff_density
+  use Diffuse_data, ONLY : useDiffuse, diff_meshMe, diff_meshcomm, &
+       diff_resistivitySolver, diff_resistivityForm, diff_useAnisoMagRes, &
+       diff_mele, diff_boltz, &
+       diff_singleSpeciesA, diff_singleSpeciesZ, diff_avo, diff_mele, &
+       diff_magFlMode, diff_magFlCoef, diff_speedlt, &
+       diff_geometry
+  
+  use diff_saData, ONLY : diff_boundary, &
+       updateDiffuse, &
+       diff_magxDomainBC, diff_magyDomainBC, diff_magzDomainBC, diff_magThetaImplct
+  use Eos_interface, ONLY : Eos_wrapped, Eos, Eos_getAbarZbar
+  use Driver_interface, ONLY : Driver_abortFlash
+  use Timers_interface, ONLY : Timers_start, Timers_stop
+  use MagneticResistivity_interface, ONLY : MagneticResistivity
+  use MagneticResistivity_data, ONLY : res_vacSpecVar, res_vacDens
+  use Grid_interface, ONLY : Grid_getBlkPtr, Grid_releaseBlkPtr, Grid_getBlkBC, &
+      Grid_advanceDiffusion, Grid_getBlkIndexLimits, Grid_fillGuardCells, &
+      Grid_getDeltas, GRID_PDE_BND_PERIODIC, GRID_PDE_BND_NEUMANN, &
+      GRID_PDE_BND_DIRICHLET, Grid_getCellCoords
+
+#include "Flash.h"
+
+#ifdef DEBUG_GRID_GCMASK
+  use Logfile_interface, ONLY : Logfile_stampVarMask
+#endif
+  use Diffuse_interface, ONLY: Diffuse_solveScalar, &
+       Diffuse_solveScalarMag, &
+       Diffuse_fluxLimiter, &
+       Diffuse_setContextInfo
+
+  implicit none
+
+#include "constants.h"
+#include "Flash_mpi.h"
+#include "Eos.h"
+#include "Eos_components.h"
+
+
+  integer,intent(IN)                       :: blockCount
+  integer,dimension(blockCount),intent(IN) :: blockList
+  real,intent(in)                          :: dt
+  integer, OPTIONAL, intent(IN)            :: pass
+  
+  integer :: i,j,k
+  integer :: lb, blockID
+  integer :: bcTypes(6,3)
+  
+  real    :: bcValues(2,6,3)
+  real    :: res_zone(2), diff_coeff, xdens, xtemp
+  
+  integer ::EosMode
+  logical :: gcmask(NUNK_VARS)  
+  
+  integer, dimension(2,MDIM):: blkLimitsGC, blkLimits
+  real, POINTER, DIMENSION(:,:,:,:) :: solnVec
+
+  real :: mion
+  real :: abar
+
+  logical,save :: gcMaskLogged =.FALSE.
+
+  integer,parameter :: cvarPARRES   = RES1_VAR
+  integer,parameter :: cvarPERPRES  = RES2_VAR
+
+  integer :: cvarsRes(2)
+  real :: theta, maxBvel, oldMAGP, newMAGP1, newMAGP2, oldENER, newENER, Qohm
+
+  !! variables used for E-field calculation and
+  !! subsequent face-centered B-field update
+  type :: blockdata
+     real, allocatable, dimension(:,:,:) :: oldEx   !! edge-centered E-fields
+     real, allocatable, dimension(:,:,:) :: oldEy   !! from time step n
+     real, allocatable, dimension(:,:,:) :: oldEz
+     real, allocatable, dimension(:,:,:) :: oldSx   !! face-centered Poynting
+     real, allocatable, dimension(:,:,:) :: oldSy   !! vector (E x B) at n
+     real, allocatable, dimension(:,:,:) :: oldSz
+  end type blockdata
+  type(blockdata), allocatable, dimension(:) :: blkdat
+  real, allocatable, dimension(:,:,:) :: newEx   !! edge-centered E-fields
+  real, allocatable, dimension(:,:,:) :: newEy   !! from time step n+1
+  real, allocatable, dimension(:,:,:) :: newEz
+  real, allocatable, dimension(:,:,:) :: newSx   !! face-centered Poynting
+  real, allocatable, dimension(:,:,:) :: newSy   !! vector (E x B) at n+1
+  real, allocatable, dimension(:,:,:) :: newSz
+  real, POINTER, DIMENSION(:,:,:,:) :: facexData, faceyData, facezData 
+  real, allocatable, dimension(:,:,:) :: facexEy, facexEz, &  !! face-centered E-fields
+                                         faceyEx, faceyEz, &
+                                         facezEx, facezEy
+  real :: facexBy, facexBz, &  !! face-centered B-fields
+          faceyBx, faceyBz, &
+          facezBx, facezBy
+  integer :: j2D, k3D, ilo, ihi, jlo, jhi, klo, khi, datasize(MDIM), datasizeGC(MDIM)
+  real :: dx, dy, dz 
+  real, dimension(MDIM) :: del
+  integer, dimension(2,MDIM):: faces
+  logical :: notLowerIBoundary, notUpperIBoundary, &
+             notLowerJBoundary, notUpperJBoundary, &
+             notLowerKBoundary, notUpperKBoundary
+  real, allocatable :: faceAreas(:,:,:,:) 
+  real, allocatable :: rFaceAreas(:,:,:), cellVolumes(:,:,:)
+  real :: bbx2, bby2, bbz2, b2, sndspd2, cfx2, cfy2, cfz2
+  real :: leftFac, rghtFac
+  logical :: calcOhmicHeating, calcOhmicHeatingBlk
+
+ 
+  !=========================================================================  
+
+  if (.not. useDiffuse) return  
+
+  theta = diff_magThetaImplct
+
+  cvarsRes = (/cvarPARRES, cvarPERPRES/)
+
+  call Timers_start("diff_advanceMag")
+
+  if (diff_resistivitySolver == IMPLCT .or. diff_resistivitySolver == RES_HYBRID) then
+     bcTypes(:,1) = diff_magxDomainBC(:)
+     bcTypes(:,2) = diff_magyDomainBC(:)
+     bcTypes(:,3) = diff_magzDomainBC(:)
+     bcValues = 0.
+
+     where (bcTypes == PERIODIC)
+        bcTypes = GRID_PDE_BND_PERIODIC
+     elsewhere (bcTypes == DIRICHLET)
+        bcTypes = GRID_PDE_BND_DIRICHLET
+        bcValues(2,:,:) = -1.0   !! Resistivity value
+     elsewhere (bcTypes == OUTFLOW)
+        bcTypes = GRID_PDE_BND_NEUMANN
+     end where
+
+     gcmask(:) = .FALSE.
+     gcmask(MAGX_VAR) = .TRUE.
+     gcmask(MAGY_VAR) = .TRUE.
+     gcmask(MAGZ_VAR) = .TRUE.
+
+
+#ifdef DEBUG_GRID_GCMASK
+     if (.NOT.gcMaskLogged) then
+        call Logfile_stampVarMask(gcmask, .FALSE., '[diff_advanceMag]', 'gcNeed')
+     end if
+#endif
+!     call Grid_fillGuardCells(CENTER,ALLDIR,masksize=NUNK_VARS, &
+!          mask=gcmask,selectBlockType=LEAF,doLogMask=.NOT.gcMaskLogged)   
+     !! Make sure guard cells are filled before we do anything
+     call Grid_fillGuardCells(CENTER,ALLDIR)
+
+
+!! ********************************************************* !!
+!!                                                           !!
+!!   1. Get resistivity coefficients                         !!
+!!                                                           !!
+!! ********************************************************* !!
+     do lb = 1, blockCount
+        blockID = blockList(lb)
+        call Grid_getBlkIndexLimits(blockID,blkLimits,blkLimitsGC)
+        call Grid_getBlkPtr(blockID, solnVec)
+
+        do k = blkLimits(LOW,KAXIS), blkLimits(HIGH,KAXIS)
+           do j = blkLimits(LOW,JAXIS), blkLimits(HIGH,JAXIS)
+              do i = blkLimits(LOW,IAXIS), blkLimits(HIGH,IAXIS)
+
+                 if (diff_resistivityForm == PARALLEL) then
+                    call MagneticResistivity(solnVec(:,i,j,k),res_zone(1))
+                    res_zone(2) = res_zone(1)
+                 else
+                    call MagneticResistivity(solnVec(:,i,j,k),res_zone(1),res_zone(2))
+                 endif
+                 solnVec(cvarPARRES,i,j,k) = res_zone(1)
+                 solnVec(cvarPERPRES,i,j,k) = res_zone(2)
+
+                 !! Set the flux limiter (use fast Alven speed):
+                 bbx2 = solnVec(MAGX_VAR,i,j,k)**2/solnVec(DENS_VAR,i,j,k)
+                 bby2 = solnVec(MAGY_VAR,i,j,k)**2/solnVec(DENS_VAR,i,j,k)
+                 bbz2 = solnVec(MAGZ_VAR,i,j,k)**2/solnVec(DENS_VAR,i,j,k)
+                 b2   = bbx2 + bby2 + bbz2
+                 sndspd2 = solnVec(GAMC_VAR,i,j,k)*solnVec(PRES_VAR,i,j,k)/solnVec(DENS_VAR,i,j,k)
+                 cfx2 = .5*((sndspd2+b2)+sqrt((sndspd2-b2)*(sndspd2-b2)+4.*sndspd2*(bby2+bbz2)))
+                 cfy2 = .5*((sndspd2+b2)+sqrt((sndspd2-b2)*(sndspd2-b2)+4.*sndspd2*(bbx2+bbz2)))
+                 cfz2 = .5*((sndspd2+b2)+sqrt((sndspd2-b2)*(sndspd2-b2)+4.*sndspd2*(bbx2+bby2)))
+
+                 cfx2 = sqrt(cfx2) + abs(solnVec(VELX_VAR,i,j,k))
+                 cfy2 = sqrt(cfy2) + abs(solnVec(VELY_VAR,i,j,k))
+                 cfz2 = sqrt(cfz2) + abs(solnVec(VELZ_VAR,i,j,k))
+                 maxBvel = max(abs(solnVec(MAGY_VAR,i,j,k)),abs(solnVec(MAGZ_VAR,i,j,k)))*cfx2
+                 if (NDIM >= 2) then
+                    maxBvel = max(maxBvel,max(abs(solnVec(MAGX_VAR,i,j,k)),abs(solnVec(MAGZ_VAR,i,j,k)))*cfy2)
+                 endif
+                 if (NDIM == 3) then
+                    maxBvel = max(maxBvel,max(abs(solnVec(MAGX_VAR,i,j,k)),abs(solnVec(MAGY_VAR,i,j,k)))*cfz2)
+                 endif
+
+                 !!maxBvel = maxval(abs(solnVec(MAGX_VAR:MAGZ_VAR,i,j,k)))*diff_speedlt
+                 solnVec(FLLM_VAR,i,j,k) = diff_magFlCoef * maxBvel
+
+              enddo
+           enddo
+        enddo
+
+        call Grid_releaseBlkPtr(blockID, solnVec)
+     end do  !! block loop
+
+     !! Fill guard cells with resistivity coefficients
+     call Grid_fillGuardCells(CENTER,ALLDIR)
+
+
+!! ********************************************************* !!
+!!                                                           !!
+!!   2. Time step n calculations:                            !!
+!!      - calculate and store edge-centered E-fields         !!
+!!      - calculate and store face-centered Poynting flux    !!
+!!                                                           !!
+!! ********************************************************* !!
+     allocate(blkdat(1:blockCount))
+     do lb = 1, blockCount
+
+        !! In 1D, there are no edges, but we still need x-faced quantities
+        call getFaceEfields()
+
+        allocate(blkdat(lb)%oldSx(ilo:ihi+1,jlo:jhi,klo:khi))
+        blkdat(lb)%oldSx = 0.
+#if NDIM > 1
+        allocate(blkdat(lb)%oldEz(ilo:ihi+1,jlo:jhi+1,klo:khi))
+        allocate(blkdat(lb)%oldSy(ilo:ihi,jlo:jhi+1,klo:khi))
+        if (NDIM == 3) then
+           allocate(blkdat(lb)%oldEx(ilo:ihi,jlo:jhi+1,klo:khi+1))
+           allocate(blkdat(lb)%oldEy(ilo:ihi+1,jlo:jhi,klo:khi+1))
+           allocate(blkdat(lb)%oldSz(ilo:ihi,jlo:jhi,klo:khi+1))
+        endif
+
+        blkdat(lb)%oldEz = 0. ; blkdat(lb)%oldSy = 0.
+        if (NDIM == 3) &
+           blkdat(lb)%oldEx = 0. ; blkdat(lb)%oldEy = 0. ; blkdat(lb)%oldSz = 0.
+#endif
+
+
+        do k = klo, khi+k3D
+           do j = jlo, jhi+j2D
+              do i = ilo, ihi+1
+
+                 !! each edge E-field is an average of 4 face-values
+                 if (NDIM == 2 .or. (NDIM == 3 .and. k < khi+1)) then
+                    blkdat(lb)%oldEz(i,j,k) = 0.25*(facexEz(i,j,k) + facexEz(i,j-1,k) + &
+                                                    faceyEz(i,j,k) + faceyEz(i-1,j,k))
+                 endif
+#if NDIM == 3
+                 if (i < ihi+1) then
+                    blkdat(lb)%oldEx(i,j,k) = 0.25*(faceyEx(i,j,k) + faceyEx(i,j,k-1) + &
+                                                    facezEx(i,j,k) + facezEx(i,j-1,k))
+                 endif
+
+                 if (j < jhi+1) then
+                    blkdat(lb)%oldEy(i,j,k) = 0.25*(facexEy(i,j,k) + facexEy(i,j,k-1) + &
+                                                    facezEy(i,j,k) + facezEy(i-1,j,k))
+                 endif
+#endif
+
+                 !! Sx = Ey*Bz - Ez*By
+                 if (j < jhi+1 .and. k < khi+1) then
+                    !! zone-centered B-fields should be averages of face-centered values, so
+                    !! averaging 2 zone-values is like averaging 4 face-values
+                    facexBy = 0.5*(solnVec(MAGY_VAR,i,j,k) + solnVec(MAGY_VAR,i-1,j,k))
+                    facexBz = 0.5*(solnVec(MAGZ_VAR,i,j,k) + solnVec(MAGZ_VAR,i-1,j,k))
+
+                    blkdat(lb)%oldSx(i,j,k) = facexEy(i,j,k)*facexBz - facexEz(i,j,k)*facexBy
+                 endif
+
+#if NDIM > 1
+                 !! Sy = Ez*Bx - Ex*Bz
+                 if (i < ihi+1 .and. k < khi+1) then
+                    faceyBx = 0.5*(solnVec(MAGX_VAR,i,j,k) + solnVec(MAGX_VAR,i,j-1,k))
+                    faceyBz = 0.5*(solnVec(MAGZ_VAR,i,j,k) + solnVec(MAGZ_VAR,i,j-1,k))
+
+                    blkdat(lb)%oldSy(i,j,k) = faceyEz(i,j,k)*faceyBx - faceyEx(i,j,k)*faceyBz
+                 endif
+#if NDIM == 3
+                 !! Sz = Ex*By - Ey*Bx
+                 if (i < ihi+1 .and. j < jhi+1) then
+                    facezBx = 0.5*(solnVec(MAGX_VAR,i,j,k) + solnVec(MAGX_VAR,i,j,k-1))
+                    facezBy = 0.5*(solnVec(MAGY_VAR,i,j,k) + solnVec(MAGY_VAR,i,j,k-1))
+
+                    blkdat(lb)%oldSz(i,j,k) = facezEx(i,j,k)*facezBy - facezEy(i,j,k)*facezBx
+                 endif
+#endif
+#endif
+
+              enddo
+           enddo
+        enddo
+
+        call Grid_releaseBlkPtr(blockID, solnVec)
+        deallocate(facexEz, facexEy)
+        if (NDIM >= 2) deallocate(faceyEz, faceyEx)
+        if (NDIM == 3) deallocate(facezEx, facezEy)
+
+     end do  !! block loop
+
+
+!! ********************************************************* !!
+!!                                                           !!
+!!   3. Diffuse zone-centered B-fields (HYPRE does an        !!
+!!      implicit solve of magnetic diffusion equation)       !!
+!!                                                           !!
+!! ********************************************************* !!
+     call Diffuse_setContextInfo(group=0, component=MAGX_VAR)
+
+
+     if (diff_resistivityForm == PARALLEL) then
+        ! We're only using parallel component, so limit this component.
+        call Diffuse_fluxLimiter(cvarPARRES, MAGX_VAR, FLLM_VAR, &
+             diff_magFlMode, blockCount, blockList)
+     else
+        ! Perpendicular resistivity is larger, so we limit the flux
+        ! by limiting this component. Parallel resistivity is
+        ! then scaled by the same factor to maintain anisotropy.
+        call Diffuse_fluxLimiter(cvarPERPRES, MAGX_VAR, FLLM_VAR, &
+             diff_magFlMode, blockCount, blockList)
+        do lb = 1, blockCount
+           blockID = blockList(lb)
+           call Grid_getBlkPtr(blockID, solnVec)
+           solnVec(cvarPARRES,:,:,:) = solnVec(cvarPARRES,:,:,:)*solnVec(FLLM_VAR,:,:,:)
+           call Grid_releaseBlkPtr(blockID, solnVec)
+        enddo
+     end if
+
+     call Diffuse_solveScalarMag(MAGX_VAR,cvarsRes, DFCF_VAR, bcTypes,    &
+          bcValues, dt, 1.0, 1.0,           &   
+          theta,pass, blockCount,blockList)
+
+
+     !! Make sure guard cells are filled with the new B-fields
+     call Grid_fillGuardCells(CENTER,ALLDIR)
+
+
+!! ********************************************************* !!
+!!                                                           !!
+!!   4. Time step n+1 calculations:                          !!
+!!      - calculate new edge-centered E-fields               !!
+!!      - calculate new face-centered Poynting flux          !!
+!!                                                           !!
+!! ********************************************************* !!
+     do lb = 1, blockCount
+
+        !! In 1D, there are no edges, but we still need x-faced quantities
+        call getFaceEfields()
+
+        allocate(newSx(ilo:ihi+1,jlo:jhi,klo:khi))
+        newSx = 0.
+#if NDIM > 1
+        allocate(newEz(ilo:ihi+1,jlo:jhi+1,klo:khi))
+        allocate(newSy(ilo:ihi,jlo:jhi+1,klo:khi))
+        if (NDIM == 3) then
+           allocate(newEx(ilo:ihi,jlo:jhi+1,klo:khi+1))
+           allocate(newEy(ilo:ihi+1,jlo:jhi,klo:khi+1))
+           allocate(newSz(ilo:ihi,jlo:jhi,klo:khi+1))
+        endif
+
+        newEz = 0. ; newSy = 0.
+        if (NDIM == 3) &
+           newEx = 0. ; newEy = 0. ; newSz = 0.
+#endif
+
+        do k = klo, khi+k3D
+           do j = jlo, jhi+j2D
+              do i = ilo, ihi+1
+
+                 if (NDIM == 2 .or. (NDIM == 3 .and. k < khi+1)) then
+                    newEz(i,j,k) = 0.25*(facexEz(i,j,k) + facexEz(i,j-1,k) + &
+                                         faceyEz(i,j,k) + faceyEz(i-1,j,k))
+                 endif
+#if NDIM == 3
+                 if (i < ihi+1) then
+                    newEx(i,j,k) = 0.25*(faceyEx(i,j,k) + faceyEx(i,j,k-1) + &
+                                         facezEx(i,j,k) + facezEx(i,j-1,k))
+                 endif
+
+                 if (j < jhi+1) then
+                    newEy(i,j,k) = 0.25*(facexEy(i,j,k) + facexEy(i,j,k-1) + &
+                                         facezEy(i,j,k) + facezEy(i-1,j,k))
+                 endif
+#endif
+
+                 !! Sx = Ey*Bz - Ez*By
+                 if (j < jhi+1 .and. k < khi+1) then
+                    !! zone-centered B-fields should be averages of face-centered values, so
+                    !! averaging 2 zone-values is like averaging 4 face-values
+                    facexBy = 0.5*(solnVec(MAGY_VAR,i,j,k) + solnVec(MAGY_VAR,i-1,j,k))
+                    facexBz = 0.5*(solnVec(MAGZ_VAR,i,j,k) + solnVec(MAGZ_VAR,i-1,j,k))
+
+                    newSx(i,j,k) = facexEy(i,j,k)*facexBz - facexEz(i,j,k)*facexBy
+                 endif
+
+#if NDIM > 1
+                 !! Sy = Ez*Bx - Ex*Bz
+                 if (i < ihi+1 .and. k < khi+1) then
+                    faceyBx = 0.5*(solnVec(MAGX_VAR,i,j,k) + solnVec(MAGX_VAR,i,j-1,k))
+                    faceyBz = 0.5*(solnVec(MAGZ_VAR,i,j,k) + solnVec(MAGZ_VAR,i,j-1,k))
+
+                    newSy(i,j,k) = faceyEz(i,j,k)*faceyBx - faceyEx(i,j,k)*faceyBz
+                 endif
+#if NDIM == 3
+                 !! Sz = Ex*By - Ey*Bx
+                 if (i < ihi+1 .and. j < jhi+1) then
+                    facezBx = 0.5*(solnVec(MAGX_VAR,i,j,k) + solnVec(MAGX_VAR,i,j,k-1))
+                    facezBy = 0.5*(solnVec(MAGY_VAR,i,j,k) + solnVec(MAGY_VAR,i,j,k-1))
+
+                    newSz(i,j,k) = facezEx(i,j,k)*facezBy - facezEy(i,j,k)*facezBx
+                 endif
+#endif
+#endif
+
+              enddo
+           enddo
+        enddo
+
+        deallocate(facexEz, facexEy)
+        if (NDIM >= 2) deallocate(faceyEz, faceyEx)
+        if (NDIM == 3) deallocate(facezEx, facezEy)
+
+
+!! ********************************************************* !!
+!!                                                           !!
+!!   5. Update face-centered B-fields                        !!
+!!      - uses old and new edge E-fields in order to do the  !!
+!!        update implicitly like the diffusion solve         !!
+!!      - uses Stokes' theorem                               !!
+!!                                                           !!
+!! ********************************************************* !!
+#if NFACE_VARS > 0
+        call Grid_getBlkPtr(blockID,facexData,FACEX)
+        call Grid_getBlkPtr(blockID,faceyData,FACEY)
+        if (NDIM == 3) call Grid_getBlkPtr(blockID,facezData,FACEZ)
+
+        !! Need the face areas
+        allocate(faceAreas(NDIM, blkLimitsGC(LOW,IAXIS):blkLimitsGC(HIGH,IAXIS), &
+                              blkLimitsGC(LOW,JAXIS):blkLimitsGC(HIGH,JAXIS), &
+                              blkLimitsGC(LOW,KAXIS):blkLimitsGC(HIGH,KAXIS)))              
+     
+        datasizeGC(1:MDIM) = blkLimitsGC(HIGH,1:MDIM) - blkLimitsGC(LOW,1:MDIM)+1
+
+        call Grid_getBlkData(blockID, CELL_FACEAREA, ILO_FACE, EXTERIOR, & 
+             blkLimitsGC(LOW,:), faceAreas(IAXIS,:,:,:), datasizeGC)        
+     
+        call Grid_getBlkData(blockID, CELL_FACEAREA, JLO_FACE, EXTERIOR, &
+             blkLimitsGC(LOW,:), faceAreas(JAXIS,:,:,:), datasizeGC)       
+     
+#if NDIM == 3
+        call Grid_getBlkData(blockID, CELL_FACEAREA, KLO_FACE, EXTERIOR, &
+             blkLimitsGC(LOW,:), faceAreas(KAXIS,:,:,:), datasizeGC)   
+#endif
+
+        do k = klo, khi+k3D
+           do j = jlo, jhi+j2D
+              do i = ilo, ihi+1
+
+                 if (j < jhi+1 .and. k < khi+1) then
+                    facexData(MAG_FACE_VAR,i,j,k) = facexData(MAG_FACE_VAR,i,j,k) - &
+                       theta*dt*dz/faceAreas(IAXIS,i,j,k)*(newEz(i,j+1,k) - newEz(i,j,k)) - &
+                       (1.-theta)*dt*dz/faceAreas(IAXIS,i,j,k)*(blkdat(lb)%oldEz(i,j+1,k) - blkdat(lb)%oldEz(i,j,k))
+                    if (NDIM == 3) then
+                       facexData(MAG_FACE_VAR,i,j,k) = facexData(MAG_FACE_VAR,i,j,k) - &
+                          theta*dt*dy/faceAreas(IAXIS,i,j,k)*(newEy(i,j,k) - newEy(i,j,k+1)) - &
+                          (1.-theta)*dt*dy/faceAreas(IAXIS,i,j,k)*(blkdat(lb)%oldEy(i,j,k) - blkdat(lb)%oldEy(i,j,k+1))
+                    endif
+                 endif
+
+                 if (i < ihi+1 .and. k < khi+1) then
+                    faceyData(MAG_FACE_VAR,i,j,k) = faceyData(MAG_FACE_VAR,i,j,k) - &
+                       theta*dt*dz/faceAreas(JAXIS,i,j,k)*(newEz(i,j,k) - newEz(i+1,j,k)) - &
+                       (1.-theta)*dt*dz/faceAreas(JAXIS,i,j,k)*(blkdat(lb)%oldEz(i,j,k) - blkdat(lb)%oldEz(i+1,j,k))
+                    if (NDIM == 3) then
+                       faceyData(MAG_FACE_VAR,i,j,k) = faceyData(MAG_FACE_VAR,i,j,k) - &
+                          theta*dt*dx/faceAreas(JAXIS,i,j,k)*(newEx(i,j,k+1) - newEx(i,j,k)) - &
+                          (1.-theta)*dt*dx/faceAreas(JAXIS,i,j,k)*(blkdat(lb)%oldEx(i,j,k+1) - blkdat(lb)%oldEx(i,j,k))
+                    endif
+                 endif
+
+#if NDIM == 3
+                 if (i < ihi+1 .and. j < jhi+1) then
+                    facezData(MAG_FACE_VAR,i,j,k) = facezData(MAG_FACE_VAR,i,j,k) - &
+                       theta*dt*dx/faceAreas(KAXIS,i,j,k)*(newEx(i,j,k) - newEx(i,j+1,k)) - &
+                       (1.-theta)*dt*dx/faceAreas(KAXIS,i,j,k)*(blkdat(lb)%oldEx(i,j,k) - blkdat(lb)%oldEx(i,j+1,k))
+                    facezData(MAG_FACE_VAR,i,j,k) = facezData(MAG_FACE_VAR,i,j,k) - &
+                       theta*dt*dy/faceAreas(KAXIS,i,j,k)*(newEy(i+1,j,k) - newEy(i,j,k)) - &
+                       (1.-theta)*dt*dy/faceAreas(KAXIS,i,j,k)*(blkdat(lb)%oldEy(i+1,j,k) - blkdat(lb)%oldEy(i,j,k))
+                 endif
+#endif
+              enddo
+           enddo
+        enddo
+        deallocate(blkdat(lb)%oldEz, newEz, faceAreas)
+        if (NDIM == 3) then
+           deallocate(blkdat(lb)%oldEx, blkdat(lb)%oldEy, newEx, newEy)
+        endif
+#endif
+
+
+!! ********************************************************* !!
+!!                                                           !!
+!!   6. Update zone-centered B-fields and energies           !!
+!!      - zone-centered B-fields are averages of the new     !!
+!!        face-centered values                               !!
+!!      - the total energy is updated from old and new       !!
+!!        face-centered Poynting fluxes making it implicit   !!
+!!        like the diffusion solve                           !!
+!!      - Ohmic heating and an energy fix are included       !!
+!!                                                           !!
+!! ********************************************************* !!
+        if (diff_geometry == CYLINDRICAL) then
+           !! Need the r-face areas and cell volumes so that div(S) is correct later
+           datasize(1:MDIM) = blkLimits(HIGH,1:MDIM) - blkLimits(LOW,1:MDIM)+1         
+           datasizeGC(1:MDIM) = blkLimitsGC(HIGH,1:MDIM) - blkLimitsGC(LOW,1:MDIM)+1
+
+           allocate(rFaceAreas(blkLimitsGC(LOW,IAXIS):blkLimitsGC(HIGH,IAXIS), &
+                              blkLimitsGC(LOW,JAXIS):blkLimitsGC(HIGH,JAXIS), &
+                              blkLimitsGC(LOW,KAXIS):blkLimitsGC(HIGH,KAXIS)))              
+     
+           call Grid_getBlkData(blockID, CELL_FACEAREA, ILO_FACE, EXTERIOR, & 
+                blkLimitsGC(LOW,:), rFaceAreas(:,:,:), datasizeGC)        
+
+           allocate(cellVolumes(blkLimits(LOW,IAXIS):blkLimits(HIGH,IAXIS), &
+                blkLimits(LOW,JAXIS):blkLimits(HIGH,JAXIS), &
+                blkLimits(LOW,KAXIS):blkLimits(HIGH,KAXIS)))
+     
+           call Grid_getBlkData(blockID, CELL_VOLUME, 0, EXTERIOR,          &
+                blkLimits(LOW,:), cellVolumes,datasize)      
+        endif
+
+        calcOhmicHeatingBlk = .false.
+
+        do k = klo, khi
+           do j = jlo, jhi
+              do i = ilo, ihi
+
+                 xdens = solnVec(DENS_VAR,i,j,k)
+                 oldMAGP = solnVec(MAGP_VAR,i,j,k)
+
+                 !! newMAGP1 is from diffused zone-centered B-fields    
+                 newMAGP1 = 0.5*dot_product(solnVec(MAGX_VAR:MAGZ_VAR,i,j,k),&
+                                           solnVec(MAGX_VAR:MAGZ_VAR,i,j,k)) 
+
+#if NFACE_VARS > 0
+                 !! Update zone-centered B-fields from updated face-centered values
+                 solnVec(MAGX_VAR,i,j,k) = 0.5*(facexData(MAG_FACE_VAR,i,j,k) + facexData(MAG_FACE_VAR,i+1,j,k))
+                 solnVec(MAGY_VAR,i,j,k) = 0.5*(faceyData(MAG_FACE_VAR,i,j,k) + faceyData(MAG_FACE_VAR,i,j+1,k))
+                 if (NDIM == 3) &
+                    solnVec(MAGZ_VAR,i,j,k) = 0.5*(facezData(MAG_FACE_VAR,i,j,k) + facezData(MAG_FACE_VAR,i,j,k+1))
+
+                 !! newMAGP2 is from the re-updated B-fields from the above averaging 
+                 newMAGP2 = 0.5*dot_product(solnVec(MAGX_VAR:MAGZ_VAR,i,j,k),&
+                                           solnVec(MAGX_VAR:MAGZ_VAR,i,j,k)) 
+
+                 solnVec(MAGP_VAR,i,j,k) = newMAGP2
+#else
+                 !! if no face fields, then the updated MAGP is just newMAGP1
+                 newMAGP2 = newMAGP1
+                 solnVec(MAGP_VAR,i,j,k) = newMAGP1
+#endif
+
+                 !! Force Ohmic heating to be zero for vacuum regions
+                 !! (we can skip all of the energy calculation below)
+                 calcOhmicHeating = .true.
+                 if (xdens <= res_vacDens) then
+                    if (res_vacSpecVar /= NONEXISTENT) then
+                       if (solnVec(res_vacSpecVar,i,j,k) > 0.5) then
+                          calcOhmicHeating = .false.
+                       endif
+                    else
+                       calcOhmicHeating = .false.
+                    endif
+                 endif
+
+
+                 if (calcOhmicHeating) then
+                    calcOhmicHeatingBlk = .true.
+                    if (diff_geometry == CARTESIAN) then
+                       leftFac = 1.
+                       rghtFac = 1.
+                    elseif (diff_geometry == CYLINDRICAL) then
+                       !! In cylindrical, Sx needs to be treated differently
+                       leftFac = dx*rFaceAreas(i,j,k)/cellVolumes(i,j,k)
+                       rghtFac = dx*rFaceAreas(i+1,j,k)/cellVolumes(i,j,k)
+                    endif
+
+                    !! Energy variables in solnVec are mass weighted
+                    !! newENER and oldENER are volume weighted
+                    solnVec(ENER_VAR,i,j,k) = solnVec(ENER_VAR,i,j,k) + oldMAGP/xdens
+                    oldENER = solnVec(ENER_VAR,i,j,k)*xdens
+
+
+                    !! total energy update from Poynting flux
+                    !! In this equation Ener is per volume
+                    !! dEner/dt = -div(S) = j . E + d(B**2/2)/dt
+                    solnVec(ENER_VAR,i,j,k) = solnVec(ENER_VAR,i,j,k) - dt/dx/xdens*( &
+                       theta*(newSx(i+1,j,k)*rghtFac - newSx(i,j,k)*leftFac) + &
+                       (1.-theta)*(blkdat(lb)%oldSx(i+1,j,k)*rghtFac - blkdat(lb)%oldSx(i,j,k)*leftFac)) 
+                    if (NDIM >= 2) then
+                       solnVec(ENER_VAR,i,j,k) = solnVec(ENER_VAR,i,j,k) - dt/dy/xdens*( &
+                          theta*(newSy(i,j+1,k) - newSy(i,j,k)) + &
+                          (1.-theta)*(blkdat(lb)%oldSy(i,j+1,k) - blkdat(lb)%oldSy(i,j,k))) 
+                    endif
+                    if (NDIM == 3) then
+                       solnVec(ENER_VAR,i,j,k) = solnVec(ENER_VAR,i,j,k) - dt/dz/xdens*( &
+                          theta*(newSz(i,j,k+1) - newSz(i,j,k)) + &
+                          (1.-theta)*(blkdat(lb)%oldSz(i,j,k+1) - blkdat(lb)%oldSz(i,j,k))) 
+                    endif
+
+                    !! Because we've re-updated the zone-centered B-fields and
+                    !! magnetic energy, we need to fix the total energy
+                    solnVec(ENER_VAR,i,j,k) = solnVec(ENER_VAR,i,j,k) + (newMAGP2 - newMAGP1)/xdens
+                    newENER = solnVec(ENER_VAR,i,j,k)*xdens
+
+                    !! Correct Ohmic heating can now be calculated and added to electron
+                    !! internal energy and magnetic energy can be removed from ENER_VAR
+                    !! dEner/dt = -div(S) = j . E + d(B**2/2)/dt
+                    !! Qohm = dEint/dt = j . E = dEner/dt - d(B**2/2)/dt
+                    Qohm = ((newENER - oldENER) - (newMAGP2 - oldMAGP))/dt
+
+#ifdef FLASH_3T
+                    solnVec(EELE_VAR,i,j,k) = solnVec(EELE_VAR,i,j,k) + Qohm*dt/xdens
+#else
+                    solnVec(EINT_VAR,i,j,k) = solnVec(EINT_VAR,i,j,k) + Qohm*dt/xdens
+#endif
+                    solnVec(ENER_VAR,i,j,k) = solnVec(ENER_VAR,i,j,k) - newMAGP2/xdens
+
+                    !! Abort if energy has become negative
+                    if (solnVec(ENER_VAR,i,j,k) < 0.) then
+                       call Driver_abortFlash("ERROR: diff_advanceMag has calculated a negative &
+                          energy! This was probably caused by a large Poynting flux and may be &
+                          avoidable by lowering the time step.")
+                    endif
+                 endif  !! if calcOhmicHeating
+     
+              enddo
+           enddo
+        enddo
+
+        call Grid_releaseBlkPtr(blockID, solnVec)
+        deallocate(blkdat(lb)%oldSx, newSx)
+        if (NDIM >= 2) deallocate(blkdat(lb)%oldSy, newSy)
+        if (NDIM == 3) deallocate(blkdat(lb)%oldSz, newSz)
+        if (diff_geometry == CYLINDRICAL) deallocate(rFaceAreas, cellVolumes)
+
+#if NFACE_VARS > 0
+        call Grid_releaseBlkPtr(blockID, facexData)
+        call Grid_releaseBlkPtr(blockID, faceyData)
+        if (NDIM == 3) call Grid_releaseBlkPtr(blockID, facezData)
+#endif
+
+
+        !! With the new electron internal energy, a call to Eos will
+        !! update the temperatures, pressures, and total internal energy
+        !! We can skip this step if Ohmic heating was never calculated
+        !! anywhere within the current block.
+        if (calcOhmicHeatingBlk) then
+#ifdef FLASH_3T
+           EosMode = MODE_DENS_EI_GATHER
+#else
+           EosMode = MODE_DENS_EI
+#endif
+           call Eos_wrapped(EosMode, blkLimits, blockList(lb))         
+        endif
+
+     end do  !! block loop
+     deallocate(blkdat)
+
+  end if  !! if resistivitySolver == IMPLCT or RES_HYBRID
+
+
+  if (.NOT.gcMaskLogged) then
+     gcMaskLogged = .TRUE.
+  end if
+  
+  call Timers_stop ("diff_advanceMag")
+  
+  return
+ 
+
+contains
+
+  !! This subroutine calculates the face-centered E-fields. Many variables
+  !! are not defined here, because this is a contained subroutine that
+  !! makes use of all variables defined in the calling subroutine.
+  subroutine getFaceEfields()
+    implicit none
+    real, allocatable, dimension(:) :: xCoord  !! these are local variables
+    real :: inv_dVr                            !! all other variables are global
+    real :: isoEtaX, isoEtaY, isoEtaZ, &  !! face-valued resistivities
+            aniEtaX, aniEtaY, aniEtaZ
+    real :: facexJx, facexJy, facexJz, &  !! face-valued currents 
+            faceyJx, faceyJy, faceyJz, & 
+            facezJx, facezJy, facezJz 
+    real :: xBx, xBy, xBz, &  !! normalized face-valued B-fields
+            yBx, yBy, yBz, &
+            zBx, zBy, zBz
+    real :: modB
+  real, PARAMETER :: TINY = 1.e-99
+
+    blockID = blockList(lb)
+    call Grid_getBlkIndexLimits(blockID,blkLimits,blkLimitsGC)
+    ilo = blkLimits(LOW,IAXIS)
+    ihi = blkLimits(HIGH,IAXIS) 
+    jlo = blkLimits(LOW,JAXIS)
+    jhi = blkLimits(HIGH,JAXIS) 
+    klo = blkLimits(LOW,KAXIS)
+    khi = blkLimits(HIGH,KAXIS)
+    j2D = 0
+    k3D = 0
+    if (NDIM >= 2) j2D = 1
+    if (NDIM == 3) k3D = 1
+
+    !! In 2D, we only need Ez to update face-centered Bx and By,
+    !! but we need all facex and facey values for Poynting vector
+    allocate(facexEz(ilo:ihi+1,jlo-j2D:jhi+j2D,klo-k3D:khi+k3D))
+    allocate(facexEy(ilo:ihi+1,jlo-j2D:jhi+j2D,klo-k3D:khi+k3D))
+    if (NDIM >= 2) then
+       allocate(faceyEz(ilo-1:ihi+1,jlo:jhi+1,ilo-k3D:khi+k3D))
+       allocate(faceyEx(ilo-1:ihi+1,jlo:jhi+1,klo-k3D:khi+k3D))
+    endif
+    if (NDIM == 3) then
+       allocate(facezEx(ilo-1:ihi+1,jlo-1:jhi+1,klo:khi+1))
+       allocate(facezEy(ilo-1:ihi+1,jlo-1:jhi+1,klo:khi+1))
+    endif
+
+    call Grid_getDeltas(blockID, del)
+    dx = del(IAXIS)
+    if (NDIM >= 2) then
+       dy = del(JAXIS)
+    else
+       dy = 1.0  !! This ensures correct calculation when using Stokes' theorem
+    endif
+    if (NDIM == 3) then
+       dz = del(KAXIS)
+    else
+       dz = 1.0  !! This ensures correct calculation when using Stokes' theorem
+    endif
+
+    !! Need r-position for cylindrical geometry
+    if (diff_geometry == CYLINDRICAL) then
+       allocate(xCoord(blkLimitsGC(HIGH,IAXIS)))
+       call Grid_getCellCoords(IAXIS, blockID, CENTER, .true., xCoord, blkLimitsGC(HIGH,IAXIS))
+    endif
+
+    call Grid_getBlkBC (blockID, faces)
+    call Grid_getBlkPtr(blockID, solnVec)
+
+    facexEz = 0. ; facexEy = 0.
+    if (NDIM >= 2) then
+       faceyEz = 0. ; faceyEx = 0.
+    endif
+    if (NDIM == 3) then
+       facezEx = 0. ; facezEy = 0.
+    endif
+
+    !! We need face-centered E-fields on every face within a block plus one
+    !! face outside of block in every direction. For example, facexEz(1,0,1)
+    !! is Ez on the first x-face below the lower j boundary. This will allow
+    !! us to calculate E-field on every edge within a block later.
+    do k = klo-k3D, khi+k3D
+       do j = jlo-j2D, jhi+j2D
+          do i = ilo-1, ihi+1
+
+             !! Using these logicals, we can keep E-fields zero on domain
+             !! boundary faces (i.e., a zero flux bc)
+             notLowerIBoundary = .FALSE.
+             notUpperIBoundary = .FALSE.
+             notLowerJBoundary = .FALSE.
+             notUpperJBoundary = .FALSE.
+             notLowerKBoundary = .FALSE.
+             notUpperKBoundary = .FALSE.
+
+             if ((i /= ilo) .or. (faces(1,IAXIS) == NOT_BOUNDARY)) notLowerIBoundary = .TRUE.
+             if ((i /= ihi+1) .or. (faces(2,IAXIS) == NOT_BOUNDARY)) notUpperIBoundary = .TRUE.
+             if (NDIM >= 2) then
+                if ((j /= jlo) .or. (faces(1,JAXIS) == NOT_BOUNDARY)) notLowerJBoundary = .TRUE.
+                if ((j /= jhi+1) .or. (faces(2,JAXIS) == NOT_BOUNDARY)) notUpperJBoundary = .TRUE.
+             endif
+             if (NDIM == 3) then
+                if ((k /= klo) .or. (faces(1,KAXIS) == NOT_BOUNDARY)) notLowerKBoundary = .TRUE.
+                if ((k /= khi+1) .or. (faces(2,KAXIS) == NOT_BOUNDARY)) notUpperKBoundary = .TRUE.
+             endif
+
+             isoEtaX = 0. ; isoEtaY = 0. ; isoEtaZ = 0.
+             aniEtaX = 0. ; aniEtaY = 0. ; aniEtaZ = 0.
+
+             facexJx = 0. ; facexJy = 0. ; facexJz = 0.
+             faceyJx = 0. ; faceyJy = 0. ; faceyJz = 0.
+             facezJx = 0. ; facezJy = 0. ; facezJz = 0.
+
+             !! Calculate face resistivities
+             if (diff_resistivityForm == FULLANISO) then
+                !! ANISOTROPIC: E = etaperp*j + (etapar-etaperp)*b*(b . j)
+                isoEtaX = 0.5*(solnVec(cvarPERPRES,i,j,k) + solnVec(cvarPERPRES,i-1,j,k))
+                aniEtaX = 0.5*(solnVec(cvarPARRES,i,j,k) + solnVec(cvarPARRES,i-1,j,k)) - isoEtaX
+#if NDIM > 1
+                isoEtaY = 0.5*(solnVec(cvarPERPRES,i,j,k) + solnVec(cvarPERPRES,i,j-1,k))
+                aniEtaY = 0.5*(solnVec(cvarPARRES,i,j,k) + solnVec(cvarPARRES,i,j-1,k)) - isoEtaY
+#if NDIM == 3
+                isoEtaZ = 0.5*(solnVec(cvarPERPRES,i,j,k) + solnVec(cvarPERPRES,i,j,k-1))
+                aniEtaZ = 0.5*(solnVec(cvarPARRES,i,j,k) + solnVec(cvarPARRES,i,j,k-1)) - isoEtaZ
+#endif
+#endif
+             elseif (diff_resistivityForm == PARALLEL) then
+                !! ISOTROPIC: E = etapar*j
+                isoEtaX = 0.5*(solnVec(cvarPARRES,i,j,k) + solnVec(cvarPARRES,i-1,j,k))
+#if NDIM > 1
+                isoEtaY = 0.5*(solnVec(cvarPARRES,i,j,k) + solnVec(cvarPARRES,i,j-1,k))
+#if NDIM == 3
+                isoEtaZ = 0.5*(solnVec(cvarPARRES,i,j,k) + solnVec(cvarPARRES,i,j,k-1))
+#endif
+#endif
+             elseif (diff_resistivityForm == PERPENDICULAR) then
+                !! ISOTROPIC: E = etaperp*j
+                isoEtaX = 0.5*(solnVec(cvarPERPRES,i,j,k) + solnVec(cvarPERPRES,i-1,j,k))
+#if NDIM > 1
+                isoEtaY = 0.5*(solnVec(cvarPERPRES,i,j,k) + solnVec(cvarPERPRES,i,j-1,k))
+#if NDIM == 3
+                isoEtaZ = 0.5*(solnVec(cvarPERPRES,i,j,k) + solnVec(cvarPERPRES,i,j,k-1))
+#endif
+#endif
+             endif
+
+
+             !! Calculate face currents
+             if (i >= ilo .and. i <= ihi .and. notLowerIBoundary) then
+                facexJz = (solnVec(MAGY_VAR,i,j,k) - solnVec(MAGY_VAR,i-1,j,k))/dx
+                if (NDIM >= 2) then
+                   facexJz = facexJz &
+                                    -0.25*(solnVec(MAGX_VAR,i-1,j+1,k) - solnVec(MAGX_VAR,i-1,j-1,k) &
+                                            +solnVec(MAGX_VAR,i,j+1,k) - solnVec(MAGX_VAR,i,j-1,k))/dy
+                endif
+                if (diff_geometry == CARTESIAN) then 
+                   facexJy = -(solnVec(MAGZ_VAR,i,j,k) - solnVec(MAGZ_VAR,i-1,j,k))/dx
+                elseif (diff_geometry == CYLINDRICAL) then
+                   !! -dBz/dx --> 1/r*d(r*Bphi)/dr (ignore sign change, it
+                   !! will work out later because cross product in S = E x B) 
+                   inv_dVr = xCoord(i)*xCoord(i) - xCoord(i-1)*abs(xCoord(i-1))
+                   inv_dVr = 2.0/inv_dVr
+                   facexJy = -(solnVec(MAGZ_VAR,i,j,k)*xCoord(i) &
+                              -solnVec(MAGZ_VAR,i-1,j,k)*abs(xCoord(i-1)))*inv_dVr
+                endif
+                if (NDIM == 3) then
+                   facexJy = facexJy &
+                             +0.25*(solnVec(MAGX_VAR,i-1,j,k+1) - solnVec(MAGX_VAR,i-1,j,k-1) &
+                                     +solnVec(MAGX_VAR,i,j,k+1) - solnVec(MAGX_VAR,i,j,k-1))/dz
+                endif
+             endif
+
+             !! Special treatment for lower-r boundary in cylindrical geometry
+             !! The Bphi derivative does not go to zero.
+             if (diff_geometry == CYLINDRICAL .and. (.not. notLowerIBoundary)) then
+                inv_dVr = xCoord(i)*xCoord(i) - xCoord(i-1)*abs(xCoord(i-1))
+                inv_dVr = 2.0/inv_dVr
+                facexJy = -(solnVec(MAGZ_VAR,i,j,k)*xCoord(i) &
+                           -solnVec(MAGZ_VAR,i-1,j,k)*abs(xCoord(i-1)))*inv_dVr
+             endif
+
+#if NDIM > 1
+             if (j >= jlo .and. j <= jhi .and. notLowerJBoundary) then
+                faceyJz = -(solnVec(MAGX_VAR,i,j,k) - solnVec(MAGX_VAR,i,j-1,k))/dy &
+                          +0.25*(solnVec(MAGY_VAR,i+1,j-1,k) - solnVec(MAGY_VAR,i-1,j-1,k) &
+                                  +solnVec(MAGY_VAR,i+1,j,k) - solnVec(MAGY_VAR,i-1,j,k))/dx
+                faceyJx = (solnVec(MAGZ_VAR,i,j,k) - solnVec(MAGZ_VAR,i,j-1,k))/dy
+                if (NDIM == 3) then
+                   faceyJx = faceyJx &
+                             -0.25*(solnVec(MAGY_VAR,i,j-1,k+1) - solnVec(MAGY_VAR,i,j-1,k-1) &
+                                     +solnVec(MAGY_VAR,i,j,k+1) - solnVec(MAGY_VAR,i,j,k-1))/dz
+                endif
+             endif
+
+#if NDIM == 3
+             if (k >= klo .and. k <= khi .and. notLowerKBoundary) then
+                facezJx = -(solnVec(MAGY_VAR,i,j,k) - solnVec(MAGY_VAR,i,j,k-1))/dz &
+                           +0.25*(solnVec(MAGZ_VAR,i,j+1,k-1) - solnVec(MAGZ_VAR,i,j-1,k-1) &
+                                   +solnVec(MAGZ_VAR,i,j+1,k) - solnVec(MAGZ_VAR,i,j-1,k))/dy
+                facezJy = (solnVec(MAGX_VAR,i,j,k) - solnVec(MAGX_VAR,i,j,k-1))/dz &
+                          -0.25*(solnVec(MAGZ_VAR,i+1,j,k-1) - solnVec(MAGZ_VAR,i-1,j,k-1) &
+                                  +solnVec(MAGZ_VAR,i+1,j,k) - solnVec(MAGZ_VAR,i-1,j,k))/dx
+             endif
+#endif
+#endif
+             if (diff_useAnisoMagRes) then
+                !! Need normal face currents and normalized face B-fields
+                if (i >= ilo .and. i <= ihi .and. notLowerIBoundary) then
+                   if (NDIM >= 2) then
+                      facexJx = 0.25*(solnVec(MAGZ_VAR,i-1,j+1,k) - solnVec(MAGZ_VAR,i-1,j-1,k) &
+                                       +solnVec(MAGZ_VAR,i,j+1,k) - solnVec(MAGZ_VAR,i,j-1,k))/dy
+                   endif
+                   if (NDIM == 3) then
+                      facexJx = facexJx &
+                                -0.25*(solnVec(MAGY_VAR,i-1,j,k+1) - solnVec(MAGY_VAR,i-1,j,k-1) &
+                                        +solnVec(MAGY_VAR,i,j,k+1) - solnVec(MAGY_VAR,i,j,k-1))/dz
+                   endif
+                   xBx = 0.5*(solnVec(MAGX_VAR,i,j,k) + solnVec(MAGX_VAR,i-1,j,k))
+                   xBy = 0.5*(solnVec(MAGY_VAR,i,j,k) + solnVec(MAGY_VAR,i-1,j,k))
+                   xBz = 0.5*(solnVec(MAGZ_VAR,i,j,k) + solnVec(MAGZ_VAR,i-1,j,k))
+                   modB = sqrt(xBx**2+xBy**2+xBz**2+TINY)
+                   xBx = xBx/modB
+                   xBy = xBy/modB
+                   xBz = xBz/modB
+                endif
+#if NDIM > 1
+                if (j >= jlo .and. j <= jhi .and. notLowerJBoundary) then
+                   if (diff_geometry == CARTESIAN) then
+                      faceyJy = -0.25*(solnVec(MAGZ_VAR,i+1,j-1,k) - solnVec(MAGZ_VAR,i-1,j-1,k) &
+                                       +solnVec(MAGZ_VAR,i+1,j,k) - solnVec(MAGZ_VAR,i-1,j,k))/dx
+                   elseif (diff_geometry == CYLINDRICAL) then
+                      inv_dVr = xCoord(i)*xCoord(i) - xCoord(i-1)*abs(xCoord(i-1))
+                      inv_dVr = 2.0/inv_dVr
+                      faceyJy = -0.25*(solnVec(MAGZ_VAR,i+1,j-1,k)*xCoord(i+1) - &
+                                       solnVec(MAGZ_VAR,i-1,j-1,k)*abs(xCoord(i-1)) &
+                                       +solnVec(MAGZ_VAR,i+1,j,k)*xCoord(i+1) - &
+                                        solnVec(MAGZ_VAR,i-1,j,k)*abs(xCoord(i-1)))*inv_dVr
+                   endif
+
+                   if (NDIM == 3) then
+                      faceyJy = faceyJy &
+                                +0.25*(solnVec(MAGX_VAR,i,j-1,k+1) - solnVec(MAGX_VAR,i,j-1,k-1) &
+                                        +solnVec(MAGX_VAR,i,j,k+1) - solnVec(MAGX_VAR,i,j,k-1))/dz
+                   endif
+                   yBx = 0.5*(solnVec(MAGX_VAR,i,j,k) + solnVec(MAGX_VAR,i,j-1,k))
+                   yBy = 0.5*(solnVec(MAGY_VAR,i,j,k) + solnVec(MAGY_VAR,i,j-1,k))
+                   yBz = 0.5*(solnVec(MAGZ_VAR,i,j,k) + solnVec(MAGZ_VAR,i,j-1,k))
+                   modB = sqrt(yBx**2+yBy**2+yBz**2+TINY)
+                   yBx = yBx/modB
+                   yBy = yBy/modB
+                   yBz = yBz/modB
+                endif
+#if NDIM == 3
+                if (k >= klo .and. k <= khi .and. notLowerKBoundary) then
+                   facezJz = 0.25*(solnVec(MAGY_VAR,i+1,j,k-1) - solnVec(MAGY_VAR,i-1,j,k-1) &
+                                    +solnVec(MAGY_VAR,i+1,j,k) - solnVec(MAGY_VAR,i-1,j,k))/dx
+                   facezJz = facezJz &
+                             -0.25*(solnVec(MAGX_VAR,i,j+1,k-1) - solnVec(MAGX_VAR,i,j-1,k-1) &
+                                     +solnVec(MAGX_VAR,i,j+1,k) - solnVec(MAGX_VAR,i,j-1,k))/dy
+                   zBx = 0.5*(solnVec(MAGX_VAR,i,j,k) + solnVec(MAGX_VAR,i,j,k-1))
+                   zBy = 0.5*(solnVec(MAGY_VAR,i,j,k) + solnVec(MAGY_VAR,i,j,k-1))
+                   zBz = 0.5*(solnVec(MAGZ_VAR,i,j,k) + solnVec(MAGZ_VAR,i,j,k-1))
+                   modB = sqrt(zBx**2+zBy**2+zBz**2+TINY)
+                   zBx = zBx/modB
+                   zBy = zBy/modB
+                   zBz = zBz/modB
+                endif
+#endif
+#endif
+             endif   !! if diff_resistivityForm == FULLANISO
+
+
+             !! Calculate face E-fields
+             !! ISOTROPIC part: Eiso = isoeta*j
+             if (i >= ilo .and. i <= ihi .and. notLowerIBoundary) then
+                facexEz(i,j,k) = isoEtaX*facexJz
+                facexEy(i,j,k) = isoEtaX*facexJy
+             endif
+
+             !! Special treatment for lower-r boundary in cylindrical geometry
+             if (diff_geometry == CYLINDRICAL .and. (.not. notLowerIBoundary)) then
+                facexEy(i,j,k) = isoEtaX*facexJy
+             endif
+
+#if NDIM > 1
+             if (j >= jlo .and. j <= jhi .and. notLowerJBoundary) then
+                faceyEz(i,j,k) = isoEtaY*faceyJz
+                faceyEx(i,j,k) = isoEtaY*faceyJx
+             endif
+
+#if NDIM == 3
+             if (k >= klo .and. k <= khi .and. notLowerKBoundary) then
+                facezEx(i,j,k) = isoEtaZ*facezJx
+                facezEy(i,j,k) = isoEtaZ*facezJy
+             endif
+#endif
+#endif
+             if (diff_useAnisoMagRes) then
+                !! ANISOTROPIC part: E = Eiso + anieta*b*(b . j)
+                if (i >= ilo .and. i <= ihi .and. notLowerIBoundary) then
+                   facexEz(i,j,k) = facexEz(i,j,k) + &
+                                    aniEtaX*xBz*(xBx*facexJx + xBy*facexJy + xBz*facexJz)
+                   facexEy(i,j,k) = facexEy(i,j,k) + &
+                                    aniEtaX*xBy*(xBx*facexJx + xBy*facexJy + xBz*facexJz)
+                endif
+#if NDIM > 1
+                if (j >= jlo .and. j <= jhi .and. notLowerJBoundary) then
+                   faceyEz(i,j,k) = faceyEz(i,j,k) + &
+                                    aniEtaY*yBz*(yBx*faceyJx + yBy*faceyJy + yBz*faceyJz)
+                   faceyEx(i,j,k) = faceyEx(i,j,k) + &
+                                    aniEtaY*yBx*(yBx*faceyJx + yBy*faceyJy + yBz*faceyJz)
+                endif
+#if NDIM == 3
+                if (k >= klo .and. k <= khi .and. notLowerKBoundary) then
+                   facezEx(i,j,k) = facezEx(i,j,k) + &
+                                    aniEtaZ*zBx*(zBx*facezJx + zBy*facezJy + zBz*facezJz)
+                   facezEy(i,j,k) = facezEy(i,j,k) + &
+                                    aniEtaZ*zBy*(zBx*facezJx + zBy*facezJy + zBz*facezJz)
+                endif
+#endif
+#endif
+             endif   !! if diff_anisoMagRes
+
+          enddo
+       enddo
+    enddo
+
+    if (diff_geometry == CYLINDRICAL) deallocate(xCoord)
+
+    return
+
+  end subroutine getFaceEfields
+
+end subroutine diff_advanceMag
+  

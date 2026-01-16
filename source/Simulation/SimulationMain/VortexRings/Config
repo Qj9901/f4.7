@@ -1,0 +1,27 @@
+###
+# Configuration file for Vortex Ring problem as described
+# in Arakeri et. al., Physics of Fluids, 16, 4, 2004.
+# GCJIV4
+###
+
+REQUIRES Driver
+REQUIRES physics/Hydro
+REQUIRES physics/Eos/EosMain/Gamma
+
+PPDEFINE NBOUNDARIES 20
+
+# Ambient conditions
+
+D sim_presAmbient	Initial ambient pressure
+PARAMETER sim_presAmbient     REAL     8.0E-5
+
+D sim_densAmbient	Initial ambient density
+PARAMETER sim_densAmbient     REAL     1.0e-3
+
+# Parameters relating to shock.
+
+D sim_xShock		x coordinate of the shock location
+PARAMETER  sim_xShock         REAL     1.0e0
+
+D sim_mach              Mach number of shock
+PARAMETER  sim_mach           REAL     1.2

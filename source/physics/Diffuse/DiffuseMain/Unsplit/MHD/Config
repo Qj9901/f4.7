@@ -1,0 +1,6 @@
+
+D res1_variable holds "parallel diffusion coefficient" for advancing magnetic diffusion problem
+VARIABLE RES1  # Parallel magnetic resistivity in Cell (i)
+
+D res2_variable holds "perpendicular diffusion coefficient" for advancing magnetic diffusion problem
+VARIABLE RES2  # Perpendicular magnetic resistivity in Cell (i)

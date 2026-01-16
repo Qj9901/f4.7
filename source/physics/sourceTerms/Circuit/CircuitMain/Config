@@ -1,0 +1,10 @@
+# Config file for the Circuit unit.
+
+PPDEFINE USE_CIRCUIT
+
+DEFAULT Constant
+EXCLUSIVE Constant FileInput McBride
+
+D useCircuit flags whether the Circuit source term is being used
+PARAMETER useCircuit BOOLEAN TRUE
+
